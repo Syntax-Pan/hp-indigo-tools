@@ -347,15 +347,25 @@
 
 <nav class="top-nav">
   <div class="nav-left">
-    <div class="nav-brand">HP Indigo Analysis Toolkit - V1.4
+    <div class="nav-brand">HP Indigo Analysis Toolkit - V1.5
       <div class="brand-changelog">
         <div class="cl-header">
           <span>📦 版本更新记录</span>
-          <span style="font-size:11px;color:#38bdf8;font-weight:500;">当前 V1.4</span>
+          <span style="font-size:11px;color:#38bdf8;font-weight:500;">当前 V1.5</span>
         </div>
         <div class="cl-ver">
           <div class="cl-ver-head">
-            <span class="cl-badge">V1.4</span>
+            <span class="cl-badge">V1.5</span>
+            <span>Uniformity Analysis 模块升级 (v12)</span>
+            <span class="cl-date">2026-12-16</span>
+          </div>
+          <ul class="cl-list">
+            <li><b>均匀性分析工具升级至 v12：</b>修复与优化 CSV 多编码/引号解析、分块/混排网格识别及色差分析体验。</li>
+          </ul>
+        </div>
+        <div class="cl-ver">
+          <div class="cl-ver-head">
+            <span class="cl-badge old">V1.4</span>
             <span>新增 Uniformity Analysis 分析模块</span>
             <span class="cl-date">2026-12-15</span>
           </div>
@@ -3934,7 +3944,7 @@ window.addEventListener('resize', () => {
 
 <script>
 /**
- * HP Indigo Uniformity Analysis Tool (v9)
+ * HP Indigo Uniformity Analysis Tool (v12)
  * Pure Offline Single-File Engine | Zero Dependencies
  */
 
@@ -4134,27 +4144,59 @@ function getHeatmapColor(dE, tol) {
 // ==========================================
 // CSV Parser
 // ==========================================
-function parseIndigoCsv(filename, text) {
-  const cleanText = text.replace(/^\\uFEFF/, '');
-  const lines = cleanText.split(/\\r\\n|\\n|\\r/).filter(l => l.trim().length > 0);
-  if (lines.length < 2) throw new Error('CSV 文件内容为空或行数不足');
+function parseCsvRecords(text) {
+  const clean = text.replace(/^\\uFEFF/, '');
+  const records = [];
+  let row = [];
+  let cur = '';
+  let inQuotes = false;
 
-  const parseLine = (line) => {
-    const res = [];
-    let cur = '', inQ = false;
-    for (let i = 0; i < line.length; i++) {
-      const ch = line[i];
-      if (ch === '"') inQ = !inQ;
-      else if (ch === ',' && !inQ) {
-        res.push(cur.trim());
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (clean[i + 1] === '"') {
+          cur += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cur += ch;
+      }
+    } else {
+      if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === ',') {
+        row.push(cur.trim());
         cur = '';
-      } else cur += ch;
+      } else if (ch === '\\r' || ch === '\\n') {
+        if (ch === '\\r' && clean[i + 1] === '\\n') i++;
+        row.push(cur.trim());
+        cur = '';
+        if (row.some(cell => cell.length > 0)) {
+          records.push(row);
+        }
+        row = [];
+      } else {
+        cur += ch;
+      }
     }
-    res.push(cur.trim());
-    return res;
-  };
+  }
+  if (cur.length > 0 || row.length > 0) {
+    row.push(cur.trim());
+    if (row.some(cell => cell.length > 0)) {
+      records.push(row);
+    }
+  }
+  return records;
+}
 
-  const headers = parseLine(lines[0]).map(h => h.replace(/^"|"$/g, '').trim());
+function parseIndigoCsv(filename, text) {
+  const records = parseCsvRecords(text);
+  if (records.length < 2) throw new Error('CSV 文件内容为空或行数不足');
+
+  const headers = records[0].map(h => h.replace(/^"|"$/g, '').trim());
   const colIdx = {};
   headers.forEach((h, i) => colIdx[h] = i);
 
@@ -4164,8 +4206,8 @@ function parseIndigoCsv(filename, text) {
   }
 
   const rows = [];
-  for (let i = 1; i < lines.length; i++) {
-    const vals = parseLine(lines[i]);
+  for (let i = 1; i < records.length; i++) {
+    const vals = records[i];
     if (vals.length < reqCols.length) continue;
 
     const c = parseFloat(vals[colIdx['C']]);
@@ -4210,8 +4252,14 @@ function parseIndigoCsv(filename, text) {
 
   if (rows.length === 0) throw new Error('未能解析出有效的色彩数据行');
 
-  const firstVals = parseLine(lines[1]);
-  const getMeta = (name) => colIdx[name] !== undefined ? (firstVals[colIdx[name]] || 'N/A') : 'N/A';
+  const firstVals = records[1];
+  const getMeta = (name) => {
+    if (colIdx[name] === undefined) return 'N/A';
+    const rawVal = firstVals[colIdx[name]];
+    if (rawVal === undefined || rawVal === null) return 'N/A';
+    const cleaned = String(rawVal).replace(/[\\r\\n]+/g, ' ').trim();
+    return cleaned.length > 0 ? cleaned : 'N/A';
+  };
 
   let side = 'Unknown';
   if (/SideA/i.test(filename)) side = 'Side A';
@@ -4270,7 +4318,12 @@ function parseIndigoCsv(filename, text) {
     }
   });
 
-  if (validXyRows.length >= 300) {
+  // Distinguish MIXED_XY (e.g., 100K/120K 780-row single sheet with multiple inks/tints in one XY grid)
+  // vs SPLIT_1560 (4 sequential CMYK blocks of ~390 rows each, including 200K/25K web presses with XY coordinates on C/M/Y)
+  const uniqueTints = new Set(rows.filter(r => r.ch !== 'W').map(r => r.tint));
+  const isFourBlockSplit = (rows.length >= 1400) || (rows.length >= 120 && rows.length % 4 === 0 && uniqueTints.size <= 3);
+
+  if (!isFourBlockSplit && validXyRows.length >= 300) {
     layoutType = 'MIXED_XY';
     const xs = [...new Set(validXyRows.map(r => r.xLoc))].sort((a, b) => a - b);
     const ys = [...new Set(validXyRows.map(r => r.yLoc))].sort((a, b) => a - b);
@@ -4290,16 +4343,15 @@ function parseIndigoCsv(filename, text) {
     layoutType = 'SPLIT_1560';
     const chOrder = ['C', 'M', 'Y', 'K'];
     const blockSize = Math.floor(rows.length / 4);
+    const hasWebPressXy = validXyRows.length >= 300; // 200K/25K web presses carry physical X/Y on C/M/Y blocks, while 15K/100K/120K split exports have X/Y = -1 across all blocks
+
     chOrder.forEach((ch, bIdx) => {
       const slice = rows.slice(bIdx * blockSize, (bIdx + 1) * blockSize);
-      const numCols = 30;
-      const numRows = Math.max(1, Math.ceil(slice.length / numCols));
-      const mat = Array.from({ length: numRows }, () => Array(numCols).fill(null));
-      slice.forEach((r, idx) => {
-        const rIdx = Math.floor(idx / numCols);
-        const cIdx = idx % numCols;
-        r.row = rIdx;
-        r.col = cIdx;
+      const sliceValidXy = slice.filter(r => r.xLoc > 0 && r.yLoc > 0);
+      const sliceXs = [...new Set(sliceValidXy.map(r => r.xLoc))].sort((a, b) => a - b);
+      const sliceYs = [...new Set(sliceValidXy.map(r => r.yLoc))].sort((a, b) => a - b);
+
+      const assignChannelMetrics = (r) => {
         const dSample = r['od' + ch];
         const dPaper = paperWhiteOd[ch];
         const dSolid = solidOd[ch];
@@ -4311,9 +4363,73 @@ function parseIndigoCsv(filename, text) {
           const den = 1 - Math.pow(10, -(dSolid - dPaper));
           r.da = den > 0.01 ? Math.min(100, Math.max(0, (num / den) * 100)) : r.tint;
         }
-        mat[rIdx][cIdx] = r;
-      });
-      grids[ch] = mat;
+      };
+
+      // Case 1: Block carries valid physical X/Y coordinates (200K/25K C, M, Y blocks)
+      // Align directly by sorted X Location (left->right: 71000->651000) and Y Location (top->bottom)
+      // Result matches printed sample: C Col1=100%, M Col1=50%, Y Col1=100%
+      if (sliceXs.length >= 20 && sliceYs.length >= 10 && sliceValidXy.length >= slice.length * 0.8) {
+        const numCols = sliceXs.length;
+        const numRows = sliceYs.length;
+        const xMap = new Map(sliceXs.map((v, i) => [v, i]));
+        const yMap = new Map(sliceYs.map((v, i) => [v, i]));
+        const mat = Array.from({ length: numRows }, () => Array(numCols).fill(null));
+        slice.forEach(r => {
+          assignChannelMetrics(r);
+          if (r.xLoc > 0 && r.yLoc > 0) {
+            const cIdx = xMap.get(r.xLoc);
+            const rIdx = yMap.get(r.yLoc);
+            r.row = rIdx;
+            r.col = cIdx;
+            mat[rIdx][cIdx] = r;
+          }
+        });
+        grids[ch] = mat;
+      } else {
+        // Case 2: Block has X/Y = -1 (either 200K/25K K-block, or 15K/100K/120K legacy 1560-row split export)
+        const numCols = 30;
+        const numRows = Math.max(1, Math.ceil(slice.length / numCols));
+        const mat = Array.from({ length: numRows }, () => Array(numCols).fill(null));
+
+        const rawRows = [];
+        for (let rIdx = 0; rIdx < numRows; rIdx++) {
+          rawRows.push(slice.slice(rIdx * numCols, (rIdx + 1) * numCols));
+        }
+
+        // Detect serpentine (boustrophedon) alternating scan rows
+        let altMatches = 0;
+        let altChecks = 0;
+        if (rawRows.length >= 2 && rawRows[0].length === numCols && rawRows[1].length === numCols) {
+          for (let c = 0; c < numCols; c++) {
+            const t0 = rawRows[0][c]?.tint;
+            const t1 = rawRows[1][c]?.tint;
+            const t1Rev = rawRows[1][numCols - 1 - c]?.tint;
+            if (t0 !== undefined && t1 !== undefined && t1Rev !== undefined && t0 !== t1) {
+              altChecks++;
+              if (t0 === t1Rev) altMatches++;
+            }
+          }
+        }
+        const isSerpentine = altChecks >= 10 && (altMatches / altChecks) >= 0.8;
+
+        // If this is a 200K/25K web-press file (hasWebPressXy === true) and we are on the K block (which lacks X/Y),
+        // Y block ended at right edge (Col 1=100%), so K block starts scanning right-to-left (Col 1=50%, matching M block phase).
+        // For 15K/100K/120K files (hasWebPressXy === false), keep original phase untouched (even rows normal, odd rows flipped).
+        const startReversed = hasWebPressXy && isSerpentine && (bIdx % 2 === 1);
+
+        rawRows.forEach((rowCells, rIdx) => {
+          const shouldReverse = isSerpentine && (startReversed ? (rIdx % 2 === 0) : (rIdx % 2 === 1));
+          const orderedCells = shouldReverse ? [...rowCells].reverse() : rowCells;
+          orderedCells.forEach((r, cIdx) => {
+            if (!r) return;
+            assignChannelMetrics(r);
+            r.row = rIdx;
+            r.col = cIdx;
+            mat[rIdx][cIdx] = r;
+          });
+        });
+        grids[ch] = mat;
+      }
     });
   }
 
@@ -4546,11 +4662,12 @@ function renderDatasetList() {
       roleTag = \`<span class="ds-role-tag role-comp">下屏</span>\`;
     }
 
+    const safeFn = escapeHtml(d.meta.filename);
     return \`
-      <div class="ds-item \${itemCls}" data-dsid="\${d.id}" title="\${d.meta.filename}&#10;左键设为当前主面\${state.viewMode === 'DUAL' ? '；右键设为对比下屏' : ''}">
+      <div class="ds-item \${itemCls}" data-dsid="\${d.id}" title="\${safeFn}&#10;左键设为当前主面\${state.viewMode === 'DUAL' ? '；右键设为对比下屏' : ''}">
         <div class="ds-item-left">
           <span class="side-pill \${sideCls}">\${shortSide}</span>
-          <span class="ds-name">\${d.meta.filename}</span>
+          <span class="ds-name">\${safeFn}</span>
         </div>
         \${roleTag}
       </div>
@@ -4701,6 +4818,15 @@ function syncSidebarControls(dsA, dsB) {
   document.getElementById('inTrackSub').textContent = subTxt;
 }
 
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function updateMetaBar(dsA, dsB) {
   const metaEl = document.getElementById('metaItems');
   const badgeEl = document.getElementById('layoutBadge');
@@ -4718,13 +4844,18 @@ function updateMetaBar(dsA, dsB) {
   let dualTag = '';
   if (state.viewMode === 'DUAL' && dsB) {
     const sideClsB = dsB.meta.side === 'Side A' ? 'side-a' : (dsB.meta.side === 'Side B' ? 'side-b' : 'side-u');
-    dualTag = \`+ <span class="side-pill \${sideClsB}">\${dsB.meta.side}</span>\`;
+    dualTag = \`+ <span class="side-pill \${sideClsB}">\${escapeHtml(dsB.meta.side)}</span>\`;
   }
 
+  const subTag = (m.substrate && m.substrate !== 'N/A')
+    ? \`<span class="meta-item" title="Substrate_ID: \${escapeHtml(m.substrate)}"><span class="meta-label">纸张:</span><span class="meta-val" style="max-width:120px; overflow:hidden; text-overflow:ellipsis; display:inline-block; vertical-align:bottom;">\${escapeHtml(m.substrate)}</span></span>\`
+    : '';
+
   metaEl.innerHTML = \`
-    <span class="side-pill \${sideCls}">\${sideText}</span>\${dualTag}
-    <span class="meta-item"><span class="meta-label">机台:</span><span class="meta-val">\${m.machine}</span></span>
-    <span class="meta-item"><span class="meta-label">时间:</span><span class="meta-val">\${m.time}</span></span>
+    <span class="side-pill \${sideCls}">\${escapeHtml(sideText)}</span>\${dualTag}
+    <span class="meta-item"><span class="meta-label">机台:</span><span class="meta-val">\${escapeHtml(m.machine)}</span></span>
+    \${subTag}
+    <span class="meta-item"><span class="meta-label">时间:</span><span class="meta-val">\${escapeHtml(m.time)}</span></span>
     <span class="meta-item"><span class="meta-label">总印数:</span><span class="meta-val">\${Number(m.impressions).toLocaleString()}</span></span>
     <span class="meta-item"><span class="meta-label">PIP:</span><span class="meta-val">\${Number(m.pipImp).toLocaleString()}</span></span>
     <span class="meta-item"><span class="meta-label">橡皮布:</span><span class="meta-val">\${Number(m.blanketImp).toLocaleString()}</span></span>
@@ -5209,14 +5340,36 @@ function resetDefaultFilters() {
 // ==========================================
 // File I/O & Directory Picker
 // ==========================================
-function readFileText(file) {
-  if (file.text) return file.text();
-  return new Promise((resolve, reject) => {
+async function readFileText(file) {
+  const buf = await (file.arrayBuffer ? file.arrayBuffer() : new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result);
     reader.onerror = () => reject(reader.error);
-    reader.readAsText(file);
-  });
+    reader.readAsArrayBuffer(file);
+  }));
+
+  const bytes = new Uint8Array(buf);
+  // Check BOM first
+  if (bytes.length >= 2 && bytes[0] === 0xFF && bytes[1] === 0xFE) {
+    return new TextDecoder('utf-16le').decode(bytes);
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xFE && bytes[1] === 0xFF) {
+    return new TextDecoder('utf-16be').decode(bytes);
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) {
+    return new TextDecoder('utf-8').decode(bytes);
+  }
+
+  // Try strict UTF-8; if invalid byte sequences exist (e.g. Windows GBK/GB18030 Chinese substrate name), fallback to gb18030
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch (_) {
+    try {
+      return new TextDecoder('gb18030').decode(bytes);
+    } catch (__) {
+      return new TextDecoder('utf-8').decode(bytes);
+    }
+  }
 }
 
 async function handleFiles(fileList) {
